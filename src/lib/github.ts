@@ -146,52 +146,13 @@ async function listOpenPulls(repo: string, token: string) {
   return pulls;
 }
 
-async function listMergedReadyPulls(repo: string, token: string) {
+async function listRecentMergedPulls(repo: string, token: string) {
   const batch = await githubFetch<GitHubPull[]>(
     `/repos/${OWNER}/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
     token,
   );
-  return batch.filter(
-    (pull) => Boolean(pull.merged_at) && hasReadyLabel(labelNames(pull.labels)),
-  );
+  return batch.filter((pull) => Boolean(pull.merged_at));
 }
-
-type OrgProjectPullContent = {
-  id?: string;
-  number?: number;
-  title?: string;
-  body?: string | null;
-  url?: string;
-  updatedAt?: string;
-  state?: string;
-  headRefName?: string;
-  author?: { login?: string } | null;
-  repository?: { name?: string } | null;
-  labels?: { nodes?: { name?: string }[] };
-};
-
-type OrgProjectItemNode = {
-  fieldValues?: {
-    nodes?: { name?: string; field?: { name?: string } }[];
-  };
-  content?: OrgProjectPullContent | null;
-};
-
-type OrgProjectQuery = {
-  data?: {
-    organization?: {
-      projectsV2?: {
-        nodes?: ({
-          id?: string;
-          title?: string;
-          number?: number;
-          items?: { nodes?: OrgProjectItemNode[] };
-        } | null)[];
-      };
-    };
-  };
-  errors?: { type?: string; message?: string }[];
-};
 
 function statusFromItem(item: {
   fieldValues?: { nodes?: { name?: string; field?: { name?: string } }[] };
@@ -301,127 +262,6 @@ async function loadPullProjects(pulls: GitHubPull[], token: string) {
   return projects;
 }
 
-async function loadOrgProjectPulls(token: string) {
-  const projects = new Map<string, ProjectLink[]>();
-  const webPulls: GitHubPull[] = [];
-  const nativePulls: GitHubPull[] = [];
-
-  const response = await fetch("https://api.github.com/graphql", {
-    method: "POST",
-    headers: {
-      Accept: "application/vnd.github+json",
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "pncodedash",
-    },
-    body: JSON.stringify({
-      query: `query($owner: String!) {
-        organization(login: $owner) {
-          projectsV2(first: 20, query: "is:open") {
-            nodes {
-              id
-              title
-              number
-              items(first: 100) {
-                nodes {
-                  fieldValues(first: 20) {
-                    nodes {
-                      ... on ProjectV2ItemFieldSingleSelectValue {
-                        name
-                        field { ... on ProjectV2SingleSelectField { name } }
-                      }
-                    }
-                  }
-                  content {
-                    ... on PullRequest {
-                      id
-                      number
-                      title
-                      body
-                      url
-                      updatedAt
-                      state
-                      headRefName
-                      author { login }
-                      repository { name }
-                      labels(first: 20) {
-                        nodes { name }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }`,
-      variables: { owner: OWNER },
-    }),
-    cache: "no-store",
-  });
-
-  if (!response.ok) {
-    throw new GitHubReadError(
-      `GitHub returned ${response.status} while reading projects.`,
-    );
-  }
-
-  const body = (await response.json()) as OrgProjectQuery;
-  if (body.errors?.length) {
-    throw projectErrorFrom(body.errors);
-  }
-
-  for (const project of body.data?.organization?.projectsV2?.nodes ?? []) {
-    const projectId = project?.id;
-    const projectTitle = project?.title?.trim();
-    const projectNumber = project?.number;
-    if (!projectId || !projectTitle || !projectNumber) continue;
-
-    for (const item of project.items?.nodes ?? []) {
-      const pr = item.content;
-      const repoName = pr?.repository?.name;
-      if (
-        !pr?.id ||
-        !pr.number ||
-        !pr.title ||
-        !pr.url ||
-        !pr.updatedAt ||
-        !pr.headRefName ||
-        (pr.state !== "OPEN" && pr.state !== "MERGED") ||
-        (repoName !== WEB_REPO && repoName !== NATIVE_REPO)
-      ) {
-        continue;
-      }
-
-      const link: ProjectLink = {
-        id: projectId,
-        title: projectTitle,
-        number: projectNumber,
-        status: statusFromItem(item),
-      };
-      projects.set(pr.id, [...(projects.get(pr.id) ?? []), link]);
-
-      const pull: GitHubPull = {
-        number: pr.number,
-        node_id: pr.id,
-        title: pr.title,
-        body: pr.body ?? null,
-        html_url: pr.url,
-        updated_at: pr.updatedAt,
-        user: pr.author?.login ? { login: pr.author.login } : null,
-        head: { ref: pr.headRefName },
-        labels: (pr.labels?.nodes ?? [])
-          .map((label) => label.name)
-          .filter((name): name is string => Boolean(name)),
-      };
-      if (repoName === WEB_REPO) webPulls.push(pull);
-      else nativePulls.push(pull);
-    }
-  }
-
-  return { projects, webPulls, nativePulls };
-}
 
 function mergePulls(...lists: GitHubPull[][]) {
   const byId = new Map<string, GitHubPull>();
@@ -555,37 +395,22 @@ export async function loadTestingFeatures(
   const [webOpen, nativeOpen, webMerged, nativeMerged] = await Promise.all([
     listOpenPulls(WEB_REPO, token),
     listOpenPulls(NATIVE_REPO, token),
-    listMergedReadyPulls(WEB_REPO, token),
-    listMergedReadyPulls(NATIVE_REPO, token),
+    listRecentMergedPulls(WEB_REPO, token),
+    listRecentMergedPulls(NATIVE_REPO, token),
   ]);
 
   let projectNotice: string | undefined;
   let projects = new Map<string, ProjectLink[]>();
-  let projectWebPulls: GitHubPull[] = [];
-  let projectNativePulls: GitHubPull[] = [];
+  const webPulls = mergePulls(webOpen, webMerged);
+  const nativePulls = mergePulls(nativeOpen, nativeMerged);
   try {
-    const loaded = await loadOrgProjectPulls(token);
-    projects = loaded.projects;
-    projectWebPulls = loaded.webPulls;
-    projectNativePulls = loaded.nativePulls;
+    projects = await loadPullProjects([...webPulls, ...nativePulls], token);
   } catch (error) {
     projectNotice =
       error instanceof GitHubReadError
         ? error.message
         : "GitHub projects could not be read.";
-    // Fall back to each pull request's own projects so open work still groups.
-    try {
-      projects = await loadPullProjects(
-        [...webOpen, ...nativeOpen, ...webMerged, ...nativeMerged],
-        token,
-      );
-    } catch {
-      // Keep the notice; label-based branches still show.
-    }
   }
-
-  const webPulls = mergePulls(webOpen, webMerged, projectWebPulls);
-  const nativePulls = mergePulls(nativeOpen, nativeMerged, projectNativePulls);
 
   return {
     features: featuresFromPulls(webPulls, nativePulls, projects),
