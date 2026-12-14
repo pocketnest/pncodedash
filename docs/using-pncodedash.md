@@ -2,7 +2,7 @@
 
 PNCodeDash is the testing board at <https://pncodedash.vercel.app>. Sign in with a verified `@pocketnest.com` Google account. Other email addresses cannot register or sign in. It shows which features are ready for testing, which branches hold the work, and which environment to test.
 
-The board reads open pull requests from two repositories:
+The board reads open and merged pull requests from two repositories:
 
 - `pocketnest/pocketnest-web`
 - `pocketnest/pocketnest-react-native`
@@ -47,4 +47,4 @@ The testing URL is filled from the latest successful deployment on the backend b
 
 ## 4. Remove it when testing is done
 
-Close the pull request, or clear both signals that put it on the board: the `ready-for-testing` label and a Ready to test project status. The branch leaves once neither one remains.
+Clear both signals that put the branch on the board: the `ready-for-testing` label and a Ready to test project status. The branch leaves once neither one remains.

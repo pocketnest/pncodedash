@@ -16,6 +16,7 @@ type GitHubPull = {
   body: string | null;
   html_url: string;
   updated_at: string;
+  merged_at?: string | null;
   user: { login: string } | null;
   head: { ref: string };
   labels: GitHubLabel[];
@@ -145,24 +146,56 @@ async function listOpenPulls(repo: string, token: string) {
   return pulls;
 }
 
-type ProjectItemNode = {
-  project?: { id?: string; title?: string; number?: number };
+async function listMergedReadyPulls(repo: string, token: string) {
+  const batch = await githubFetch<GitHubPull[]>(
+    `/repos/${OWNER}/${repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100`,
+    token,
+  );
+  return batch.filter(
+    (pull) => Boolean(pull.merged_at) && hasReadyLabel(labelNames(pull.labels)),
+  );
+}
+
+type OrgProjectPullContent = {
+  id?: string;
+  number?: number;
+  title?: string;
+  body?: string | null;
+  url?: string;
+  updatedAt?: string;
+  state?: string;
+  headRefName?: string;
+  author?: { login?: string } | null;
+  repository?: { name?: string } | null;
+  labels?: { nodes?: { name?: string }[] };
+};
+
+type OrgProjectItemNode = {
   fieldValues?: {
     nodes?: { name?: string; field?: { name?: string } }[];
   };
+  content?: OrgProjectPullContent | null;
 };
 
-type ProjectQuery = {
+type OrgProjectQuery = {
   data?: {
-    nodes?: ({
-      id?: string;
-      projectItems?: { nodes?: ProjectItemNode[] };
-    } | null)[];
+    organization?: {
+      projectsV2?: {
+        nodes?: ({
+          id?: string;
+          title?: string;
+          number?: number;
+          items?: { nodes?: OrgProjectItemNode[] };
+        } | null)[];
+      };
+    };
   };
   errors?: { type?: string; message?: string }[];
 };
 
-function statusFromItem(item: ProjectItemNode) {
+function statusFromItem(item: {
+  fieldValues?: { nodes?: { name?: string; field?: { name?: string } }[] };
+}) {
   for (const value of item.fieldValues?.nodes ?? []) {
     if (value.field?.name?.toLowerCase() === "status" && value.name) {
       return value.name;
@@ -171,28 +204,30 @@ function statusFromItem(item: ProjectItemNode) {
   return "";
 }
 
-async function loadProjects(pulls: GitHubPull[], token: string) {
+async function loadOrgProjectPulls(token: string) {
   const projects = new Map<string, ProjectLink[]>();
-  const ids = [...new Set(pulls.map((pull) => pull.node_id).filter(Boolean))];
+  const webPulls: GitHubPull[] = [];
+  const nativePulls: GitHubPull[] = [];
 
-  for (let index = 0; index < ids.length; index += 50) {
-    const response = await fetch("https://api.github.com/graphql", {
-      method: "POST",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${token}`,
-        "Content-Type": "application/json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "pncodedash",
-      },
-      body: JSON.stringify({
-        query: `query($ids: [ID!]!) {
-          nodes(ids: $ids) {
-            ... on PullRequest {
+  const response = await fetch("https://api.github.com/graphql", {
+    method: "POST",
+    headers: {
+      Accept: "application/vnd.github+json",
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "pncodedash",
+    },
+    body: JSON.stringify({
+      query: `query($owner: String!) {
+        organization(login: $owner) {
+          projectsV2(first: 20, query: "is:open") {
+            nodes {
               id
-              projectItems(first: 10) {
+              title
+              number
+              items(first: 100) {
                 nodes {
-                  project { id title number }
                   fieldValues(first: 20) {
                     nodes {
                       ... on ProjectV2ItemFieldSingleSelectValue {
@@ -201,48 +236,111 @@ async function loadProjects(pulls: GitHubPull[], token: string) {
                       }
                     }
                   }
+                  content {
+                    ... on PullRequest {
+                      id
+                      number
+                      title
+                      body
+                      url
+                      updatedAt
+                      state
+                      headRefName
+                      author { login }
+                      repository { name }
+                      labels(first: 20) {
+                        nodes { name }
+                      }
+                    }
+                  }
                 }
               }
             }
           }
-        }`,
-        variables: { ids: ids.slice(index, index + 50) },
-      }),
-      cache: "no-store",
-    });
+        }
+      }`,
+      variables: { owner: OWNER },
+    }),
+    cache: "no-store",
+  });
 
-    if (!response.ok) {
-      throw new GitHubReadError(
-        `GitHub returned ${response.status} while reading projects.`,
-      );
-    }
+  if (!response.ok) {
+    throw new GitHubReadError(
+      `GitHub returned ${response.status} while reading projects.`,
+    );
+  }
 
-    const body = (await response.json()) as ProjectQuery;
-    if (body.errors?.length) {
-      const missingScope = body.errors.some(
-        (error) => error.type === "INSUFFICIENT_SCOPES",
-      );
-      throw new GitHubReadError(
-        missingScope
-          ? "The GitHub token needs permission to read Projects so branches can be grouped by project."
-          : "GitHub projects could not be read.",
-      );
-    }
+  const body = (await response.json()) as OrgProjectQuery;
+  if (body.errors?.length) {
+    const missingScope = body.errors.some(
+      (error) => error.type === "INSUFFICIENT_SCOPES",
+    );
+    throw new GitHubReadError(
+      missingScope
+        ? "The GitHub token needs permission to read Projects so branches can be grouped by project."
+        : "GitHub projects could not be read.",
+    );
+  }
 
-    for (const node of body.data?.nodes ?? []) {
-      if (!node?.id) continue;
-      const links = (node.projectItems?.nodes ?? []).flatMap((item) => {
-        const id = item.project?.id;
-        const title = item.project?.title?.trim();
-        const number = item.project?.number;
-        if (!id || !title || !number) return [];
-        return [{ id, title, number, status: statusFromItem(item) }];
-      });
-      projects.set(node.id, links);
+  for (const project of body.data?.organization?.projectsV2?.nodes ?? []) {
+    const projectId = project?.id;
+    const projectTitle = project?.title?.trim();
+    const projectNumber = project?.number;
+    if (!projectId || !projectTitle || !projectNumber) continue;
+
+    for (const item of project.items?.nodes ?? []) {
+      const pr = item.content;
+      const repoName = pr?.repository?.name;
+      if (
+        !pr?.id ||
+        !pr.number ||
+        !pr.title ||
+        !pr.url ||
+        !pr.updatedAt ||
+        !pr.headRefName ||
+        (pr.state !== "OPEN" && pr.state !== "MERGED") ||
+        (repoName !== WEB_REPO && repoName !== NATIVE_REPO)
+      ) {
+        continue;
+      }
+
+      const link: ProjectLink = {
+        id: projectId,
+        title: projectTitle,
+        number: projectNumber,
+        status: statusFromItem(item),
+      };
+      projects.set(pr.id, [...(projects.get(pr.id) ?? []), link]);
+
+      const pull: GitHubPull = {
+        number: pr.number,
+        node_id: pr.id,
+        title: pr.title,
+        body: pr.body ?? null,
+        html_url: pr.url,
+        updated_at: pr.updatedAt,
+        user: pr.author?.login ? { login: pr.author.login } : null,
+        head: { ref: pr.headRefName },
+        labels: (pr.labels?.nodes ?? [])
+          .map((label) => label.name)
+          .filter((name): name is string => Boolean(name)),
+      };
+      if (repoName === WEB_REPO) webPulls.push(pull);
+      else nativePulls.push(pull);
     }
   }
 
-  return projects;
+  return { projects, webPulls, nativePulls };
+}
+
+function mergePulls(...lists: GitHubPull[][]) {
+  const byId = new Map<string, GitHubPull>();
+  for (const list of lists) {
+    for (const pull of list) {
+      if (!byId.has(pull.node_id)) byId.set(pull.node_id, pull);
+    }
+  }
+  return [...byId.values()];
 }
 
 type Group = {
@@ -364,22 +462,31 @@ function addPull(
 export async function loadTestingFeatures(
   token: string,
 ): Promise<TestingFeaturesResult> {
-  const [webPulls, nativePulls] = await Promise.all([
+  const [webOpen, nativeOpen, webMerged, nativeMerged] = await Promise.all([
     listOpenPulls(WEB_REPO, token),
     listOpenPulls(NATIVE_REPO, token),
+    listMergedReadyPulls(WEB_REPO, token),
+    listMergedReadyPulls(NATIVE_REPO, token),
   ]);
-  const pulls = [...webPulls, ...nativePulls];
 
   let projectNotice: string | undefined;
   let projects = new Map<string, ProjectLink[]>();
+  let projectWebPulls: GitHubPull[] = [];
+  let projectNativePulls: GitHubPull[] = [];
   try {
-    projects = await loadProjects(pulls, token);
+    const loaded = await loadOrgProjectPulls(token);
+    projects = loaded.projects;
+    projectWebPulls = loaded.webPulls;
+    projectNativePulls = loaded.nativePulls;
   } catch (error) {
     projectNotice =
       error instanceof GitHubReadError
         ? error.message
         : "GitHub projects could not be read.";
   }
+
+  const webPulls = mergePulls(webOpen, webMerged, projectWebPulls);
+  const nativePulls = mergePulls(nativeOpen, nativeMerged, projectNativePulls);
 
   return {
     features: featuresFromPulls(webPulls, nativePulls, projects),

@@ -1,6 +1,6 @@
 # PNCodeDash
 
-A testing board for Pocketnest features. It reads open pull requests from
+A testing board for Pocketnest features. It reads open and merged pull requests from
 `pocketnest/pocketnest-web` and `pocketnest/pocketnest-react-native`. A pull
 request is included when it has the `ready-for-testing` label or its GitHub
 Project status is Ready to test. Pull requests on the same project are grouped
