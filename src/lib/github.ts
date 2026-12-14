@@ -204,6 +204,103 @@ function statusFromItem(item: {
   return "";
 }
 
+type ProjectItemNode = {
+  project?: { id?: string; title?: string; number?: number };
+  fieldValues?: {
+    nodes?: { name?: string; field?: { name?: string } }[];
+  };
+};
+
+type ProjectQuery = {
+  data?: {
+    nodes?: ({
+      id?: string;
+      projectItems?: { nodes?: ProjectItemNode[] };
+    } | null)[];
+  };
+  errors?: { type?: string; message?: string }[];
+};
+
+function projectErrorFrom(errors: { type?: string; message?: string }[]) {
+  const missingScope = errors.some(
+    (error) => error.type === "INSUFFICIENT_SCOPES",
+  );
+  if (missingScope) {
+    return new GitHubReadError(
+      "The GitHub token needs permission to read Projects so branches can be grouped by project.",
+    );
+  }
+  const first = errors[0];
+  const type = first?.type ? ` (${first.type})` : "";
+  const detail = first?.message ? ` ${first.message.slice(0, 200)}` : "";
+  return new GitHubReadError(`GitHub projects could not be read${type}.${detail}`);
+}
+
+async function loadPullProjects(pulls: GitHubPull[], token: string) {
+  const projects = new Map<string, ProjectLink[]>();
+  const ids = [...new Set(pulls.map((pull) => pull.node_id).filter(Boolean))];
+
+  for (let index = 0; index < ids.length; index += 50) {
+    const response = await fetch("https://api.github.com/graphql", {
+      method: "POST",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "pncodedash",
+      },
+      body: JSON.stringify({
+        query: `query($ids: [ID!]!) {
+          nodes(ids: $ids) {
+            ... on PullRequest {
+              id
+              projectItems(first: 10) {
+                nodes {
+                  project { id title number }
+                  fieldValues(first: 20) {
+                    nodes {
+                      ... on ProjectV2ItemFieldSingleSelectValue {
+                        name
+                        field { ... on ProjectV2SingleSelectField { name } }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }`,
+        variables: { ids: ids.slice(index, index + 50) },
+      }),
+      cache: "no-store",
+    });
+
+    if (!response.ok) {
+      throw new GitHubReadError(
+        `GitHub returned ${response.status} while reading projects.`,
+      );
+    }
+
+    const body = (await response.json()) as ProjectQuery;
+    if (body.errors?.length) throw projectErrorFrom(body.errors);
+
+    for (const node of body.data?.nodes ?? []) {
+      if (!node?.id) continue;
+      const links = (node.projectItems?.nodes ?? []).flatMap((item) => {
+        const id = item.project?.id;
+        const title = item.project?.title?.trim();
+        const number = item.project?.number;
+        if (!id || !title || !number) return [];
+        return [{ id, title, number, status: statusFromItem(item) }];
+      });
+      projects.set(node.id, links);
+    }
+  }
+
+  return projects;
+}
+
 async function loadOrgProjectPulls(token: string) {
   const projects = new Map<string, ProjectLink[]>();
   const webPulls: GitHubPull[] = [];
@@ -272,14 +369,7 @@ async function loadOrgProjectPulls(token: string) {
 
   const body = (await response.json()) as OrgProjectQuery;
   if (body.errors?.length) {
-    const missingScope = body.errors.some(
-      (error) => error.type === "INSUFFICIENT_SCOPES",
-    );
-    throw new GitHubReadError(
-      missingScope
-        ? "The GitHub token needs permission to read Projects so branches can be grouped by project."
-        : "GitHub projects could not be read.",
-    );
+    throw projectErrorFrom(body.errors);
   }
 
   for (const project of body.data?.organization?.projectsV2?.nodes ?? []) {
@@ -483,6 +573,15 @@ export async function loadTestingFeatures(
       error instanceof GitHubReadError
         ? error.message
         : "GitHub projects could not be read.";
+    // Fall back to each pull request's own projects so open work still groups.
+    try {
+      projects = await loadPullProjects(
+        [...webOpen, ...nativeOpen, ...webMerged, ...nativeMerged],
+        token,
+      );
+    } catch {
+      // Keep the notice; label-based branches still show.
+    }
   }
 
   const webPulls = mergePulls(webOpen, webMerged, projectWebPulls);
